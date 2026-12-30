@@ -98,6 +98,8 @@ if [ "$METRICS_BEFORE" = "$METRICS_AFTER" ]; then
 else
   echo "WARNING: joins_total changed ($METRICS_BEFORE -> $METRICS_AFTER), expected same session"
 fi
+echo "deviceCount (expect 2): $(echo "$REJOIN_RESP" | jq -r .deviceCount)"
+echo "recentChat count (expect 1): $(echo "$REJOIN_RESP" | jq -r '.recentChat | length')"
 
 # 9. Host ends the party.
 step "9. Host ends the party"
@@ -129,7 +131,7 @@ curl -s -X POST "$BASE/parties/$LIVE_PARTY_ID/playback" \
 sleep 6
 LIVE_SYNC=$(curl -s "$BASE/parties/$LIVE_PARTY_ID/sync" -H "X-User-Id: host1")
 echo "$LIVE_SYNC" | jq .
-echo "LIVE expected position (approx 1000): $(echo "$LIVE_SYNC" | jq -r .expectedPositionMs)"
+echo "LIVE expected position (55s + server uptime since simulated broadcast start): $(echo "$LIVE_SYNC" | jq -r .expectedPositionMs)"
 
 echo
 echo "Demo complete."

@@ -81,4 +81,46 @@ class MetricsServiceTest {
         Map<String, Object> result = metrics.computeMetrics();
         assertThat(result.get("subscription_conversions")).isEqualTo(1L);
     }
+
+    @Test
+    void conversionRateIsZeroWhenNoNonSubscribedJoiners() {
+        MetricsService metrics = new MetricsService();
+        metrics.recordSession(new Session("wp_1", "sub1", false, true, 0L, false));
+        metrics.recordPurchase("sub1", "plan-pro", 10_000L);
+
+        Map<String, Object> result = metrics.computeMetrics();
+        assertThat(result.get("subscription_conversions")).isEqualTo(0L);
+        assertThat((Double) result.get("conversion_rate")).isEqualTo(0.0);
+    }
+
+    @Test
+    void conversionRateOnlyCountsNonSubscribedJoinersInNumerator() {
+        MetricsService metrics = new MetricsService();
+        metrics.recordSession(new Session("wp_1", "alreadySub", false, true, 0L, false));
+        metrics.recordSession(new Session("wp_1", "guest1", true, false, 0L, false));
+        metrics.recordSession(new Session("wp_1", "viewer2", false, false, 0L, false));
+
+        metrics.recordPurchase("alreadySub", "plan-pro", 5_000L);
+        metrics.recordPurchase("guest1", "plan-basic", 10_000L);
+
+        Map<String, Object> result = metrics.computeMetrics();
+        assertThat(result.get("subscription_conversions")).isEqualTo(1L);
+        assertThat((Double) result.get("conversion_rate")).isEqualTo(0.5);
+    }
+
+    @Test
+    void interactionRateExcludesHostWhoIsNotInJoinSessions() {
+        MetricsService metrics = new MetricsService();
+        metrics.recordSession(new Session("wp_1", "viewerA", false, false, 0L, false));
+        metrics.recordSession(new Session("wp_1", "guest1", true, false, 0L, false));
+        // Host is not recorded as a join session.
+        metrics.recordInteraction("host1", "reaction");
+        metrics.recordInteraction("viewerA", "chat");
+
+        Map<String, Object> result = metrics.computeMetrics();
+        assertThat(result.get("interacting_users")).isEqualTo(1L);
+        assertThat((Double) result.get("interaction_rate")).isEqualTo(0.5);
+        assertThat(result.get("reactions_total")).isEqualTo(1L);
+        assertThat(result.get("chat_total")).isEqualTo(1L);
+    }
 }

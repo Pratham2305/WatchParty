@@ -4,6 +4,7 @@ import com.example.watchparty.Models.CatalogItem;
 import com.example.watchparty.Models.Correction;
 import com.example.watchparty.Models.CorrectionAction;
 import com.example.watchparty.Models.CreatePartyResponse;
+import com.example.watchparty.Models.Interaction;
 import com.example.watchparty.Models.InvitePreview;
 import com.example.watchparty.Models.JoinResponse;
 import com.example.watchparty.Models.Mode;
@@ -22,6 +23,8 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,11 +38,14 @@ public class WatchPartyService {
 
     private static final String ALPHANUMERIC = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int MAX_RECENT_CHAT = 50;
+    // Simulates a live broadcast that started 60s before server startup so /sync is positive before host PLAY.
+    private static final long LIVE_BROADCAST_START_MS = System.currentTimeMillis() - 60_000L;
 
     private static final List<CatalogItem> CATALOG = List.of(
             new CatalogItem("mv-001", "The Great Heist", Mode.VOD, 7_200_000L),
             new CatalogItem("mv-002", "Garden of Time", Mode.VOD, 5_400_000L),
-            new CatalogItem("live-001", "Studio 42 Live", Mode.LIVE, null)
+            new CatalogItem("live-001", "Studio 42 Live", Mode.LIVE, null, LIVE_BROADCAST_START_MS)
     );
 
     private final Map<String, Party> partiesById = new ConcurrentHashMap<>();
@@ -47,6 +53,7 @@ public class WatchPartyService {
     private final Map<String, Playback> playbackByPartyId = new ConcurrentHashMap<>();
     private final Map<String, Map<String, Session>> sessionsByParty = new ConcurrentHashMap<>();
     private final Map<String, String> displayNamesByPartyAndUser = new ConcurrentHashMap<>();
+    private final Map<String, Deque<Interaction>> recentChatByParty = new ConcurrentHashMap<>();
 
     private final SseRegistry sseRegistry;
     private final MetricsService metricsService;
@@ -66,7 +73,7 @@ public class WatchPartyService {
         return CATALOG.stream().filter(c -> c.title.toLowerCase().contains(needle)).toList();
     }
 
-    public CreatePartyResponse createParty(String hostId, boolean subscribed, String contentId, Mode mode) {
+    public CreatePartyResponse createParty(String hostId, boolean subscribed, String contentId, Mode mode, String deviceId) {
         if (!subscribed) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only subscribers can create parties");
         }
@@ -84,13 +91,15 @@ public class WatchPartyService {
         partyIdByShareToken.put(token, id);
 
         Long durationMs = mode == Mode.VOD ? catalogItem.durationMs : null;
-        playbackByPartyId.put(id, new Playback(PlaybackStatus.PAUSED, 0, now, null, durationMs));
+        Long streamStartMs = mode == Mode.LIVE ? catalogItem.broadcastStartMs : null;
+        playbackByPartyId.put(id, new Playback(PlaybackStatus.PAUSED, 0, now, streamStartMs, durationMs));
 
         Session hostSession = new Session(id, hostId, false, true, now, false);
+        hostSession.deviceIds.add(normalizeDeviceId(deviceId));
         sessionsByParty.computeIfAbsent(id, k -> new ConcurrentHashMap<>()).put(hostId, hostSession);
         displayNamesByPartyAndUser.put(id + ":" + hostId, hostId);
+        // Host is excluded from joins_total, unique_joiners, and join shares.
         metricsService.recordPartyCreated();
-        metricsService.recordSession(hostSession);
 
         String shareLink = "https://watchparty.example.test/invite/" + token;
         return new CreatePartyResponse(id, token, shareLink);
@@ -98,119 +107,203 @@ public class WatchPartyService {
 
     public PlaybackState applyPlayback(String partyId, String userId, PlaybackActionType action, Long positionMs) {
         Party party = getPartyOrThrow(partyId);
-        requireActive(party);
-        requireHost(party, userId);
-        Playback playback = playbackByPartyId.get(partyId);
-        long now = System.currentTimeMillis();
+        PlaybackState state;
+        synchronized (party) {
+            requireActive(party);
+            requireHost(party, userId);
 
-        if (party.mode == Mode.LIVE && (action == PlaybackActionType.PAUSE || action == PlaybackActionType.SEEK)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "LIVE parties cannot be paused or seeked");
-        }
+            if (party.mode == Mode.LIVE && (action == PlaybackActionType.PAUSE || action == PlaybackActionType.SEEK)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "LIVE parties cannot be paused or seeked");
+            }
 
-        switch (action) {
-            case PLAY -> {
-                long pos = positionMs != null ? positionMs : 0;
-                playback.anchorPositionMs = pos;
-                playback.anchorAtMs = now;
-                playback.status = PlaybackStatus.PLAYING;
-                if (party.mode == Mode.LIVE && playback.streamStartMs == null) {
-                    playback.streamStartMs = now;
+            Playback playback = playbackByPartyId.get(partyId);
+            synchronized (playback) {
+                long now = System.currentTimeMillis();
+                if (party.mode == Mode.LIVE) {
+                    if (action == PlaybackActionType.PLAY) {
+                        if (playback.streamStartMs == null) {
+                            playback.streamStartMs = now;
+                        }
+                        playback.status = PlaybackStatus.PLAYING;
+                    }
+                } else {
+                    switch (action) {
+                        case PLAY -> {
+                            long pos;
+                            if (positionMs != null) {
+                                validateVodPosition(positionMs, playback.durationMs);
+                                pos = positionMs;
+                            } else if (playback.status == PlaybackStatus.PAUSED) {
+                                pos = playback.anchorPositionMs;
+                            } else {
+                                pos = SyncMath.expectedVodPositionMs(playback.status, playback.anchorPositionMs,
+                                        playback.anchorAtMs, playback.durationMs, now);
+                            }
+                            playback.anchorPositionMs = pos;
+                            playback.anchorAtMs = now;
+                            playback.status = PlaybackStatus.PLAYING;
+                        }
+                        case PAUSE -> {
+                            long expected = SyncMath.expectedVodPositionMs(playback.status, playback.anchorPositionMs,
+                                    playback.anchorAtMs, playback.durationMs, now);
+                            playback.anchorPositionMs = expected;
+                            playback.anchorAtMs = now;
+                            playback.status = PlaybackStatus.PAUSED;
+                        }
+                        case SEEK -> {
+                            if (positionMs == null) {
+                                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "positionMs is required for SEEK");
+                            }
+                            validateVodPosition(positionMs, playback.durationMs);
+                            playback.anchorPositionMs = positionMs;
+                            playback.anchorAtMs = now;
+                        }
+                    }
                 }
-            }
-            case PAUSE -> {
-                long expected = SyncMath.expectedVodPositionMs(playback.status, playback.anchorPositionMs,
-                        playback.anchorAtMs, playback.durationMs, now);
-                playback.anchorPositionMs = expected;
-                playback.anchorAtMs = now;
-                playback.status = PlaybackStatus.PAUSED;
-            }
-            case SEEK -> {
-                long pos = positionMs != null ? positionMs : 0;
-                playback.anchorPositionMs = pos;
-                playback.anchorAtMs = now;
+                playback.version++;
+                state = currentPlaybackState(party, playback, now);
             }
         }
-
-        PlaybackState state = currentPlaybackState(party, playback, now);
         broadcastJson(partyId, "playback", state);
         return state;
     }
 
     public SyncPayload sync(String partyId, String userId, Long clientPositionMs) {
         Party party = getPartyOrThrow(partyId);
-        requireParticipant(partyId, userId);
-        Playback playback = playbackByPartyId.get(partyId);
-        return buildSyncPayload(party, playback, clientPositionMs);
+        synchronized (party) {
+            Session session = requireActiveParticipant(partyId, userId);
+            Playback playback = playbackByPartyId.get(partyId);
+            synchronized (playback) {
+                return buildSyncPayload(party, playback, session, clientPositionMs);
+            }
+        }
     }
 
     public void endParty(String partyId, String userId) {
         Party party = getPartyOrThrow(partyId);
-        requireHost(party, userId);
-        if (party.status == PartyStatus.ENDED) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        party.status = PartyStatus.ENDED;
-        party.endedAt = now;
-        Map<String, Session> sessions = sessionsByParty.getOrDefault(partyId, Map.of());
-        for (Session session : sessions.values()) {
-            if (session.leftAt == null) {
-                session.leftAt = now;
+        long endedAt;
+        synchronized (party) {
+            requireHost(party, userId);
+            if (party.status == PartyStatus.ENDED) {
+                return;
+            }
+            endedAt = System.currentTimeMillis();
+            party.status = PartyStatus.ENDED;
+            party.endedAt = endedAt;
+            Map<String, Session> sessions = sessionsByParty.getOrDefault(partyId, Map.of());
+            for (Session session : sessions.values()) {
+                session.deviceIds.clear();
+                if (session.leftAt == null) {
+                    session.leftAt = endedAt;
+                }
             }
         }
-        broadcastJson(partyId, "party.ended", Map.of("partyId", partyId, "endedAt", now));
+        broadcastJson(partyId, "party.ended", Map.of("partyId", partyId, "endedAt", endedAt));
+        sseRegistry.completeParty(partyId);
     }
 
     public InvitePreview previewInvite(String token) {
         Party party = getPartyByToken(token);
-        if (party.status == PartyStatus.ENDED) {
-            throw new ResponseStatusException(HttpStatus.GONE, "Party has ended");
+        synchronized (party) {
+            if (party.status == PartyStatus.ENDED) {
+                throw new ResponseStatusException(HttpStatus.GONE, "Party has ended");
+            }
+            metricsService.recordPreview();
+            int participantCount = (int) activeSessions(party.id).count();
+            return new InvitePreview(party.id, party.mode, party.contentId, party.status, participantCount);
         }
-        metricsService.recordPreview();
-        int participantCount = (int) activeSessions(party.id).count();
-        return new InvitePreview(party.id, party.mode, party.contentId, party.status, participantCount);
     }
 
-    public JoinResponse joinInvite(String token, String rawUserId, boolean subscribed, String displayName) {
+    public JoinResponse joinInvite(String token, String rawUserId, boolean subscribed, String displayName, String deviceId) {
         Party party = getPartyByToken(token);
-        if (party.status == PartyStatus.ENDED) {
-            throw new ResponseStatusException(HttpStatus.GONE, "Party has ended");
+        boolean emitJoined = false;
+        String userId;
+        JoinResponse response;
+        synchronized (party) {
+            if (party.status == PartyStatus.ENDED) {
+                throw new ResponseStatusException(HttpStatus.GONE, "Party has ended");
+            }
+
+            boolean missingHeader = rawUserId == null || rawUserId.isBlank();
+            userId = missingHeader ? "guest-" + randomString(8) : rawUserId;
+            String normalizedDevice = normalizeDeviceId(deviceId);
+
+            Map<String, Session> sessions = sessionsByParty.computeIfAbsent(party.id, k -> new ConcurrentHashMap<>());
+            Session existing = sessions.get(userId);
+            Playback playback = playbackByPartyId.get(party.id);
+            Session activeSession;
+
+            if (existing != null && existing.leftAt == null) {
+                existing.deviceIds.add(normalizedDevice);
+                activeSession = existing;
+            } else {
+                long now = System.currentTimeMillis();
+                long expected;
+                synchronized (playback) {
+                    expected = expectedPosition(party, playback, now);
+                }
+                boolean lateJoin = expected > 0;
+                Session session = new Session(party.id, userId, missingHeader, subscribed, now, lateJoin);
+                session.deviceIds.add(normalizedDevice);
+                sessions.put(userId, session);
+                if (displayName != null && !displayName.isBlank()) {
+                    displayNamesByPartyAndUser.put(party.id + ":" + userId, displayName);
+                } else {
+                    displayNamesByPartyAndUser.putIfAbsent(party.id + ":" + userId, userId);
+                }
+                metricsService.recordSession(session);
+                activeSession = session;
+                emitJoined = true;
+            }
+
+            SyncPayload sync;
+            synchronized (playback) {
+                sync = buildSyncPayload(party, playback, activeSession, null);
+            }
+            response = new JoinResponse(userId, sync, activeSession.deviceIds.size(), recentChat(party.id));
         }
-
-        boolean missingHeader = rawUserId == null || rawUserId.isBlank();
-        String userId = missingHeader ? "guest-" + randomString(8) : rawUserId;
-
-        Map<String, Session> sessions = sessionsByParty.computeIfAbsent(party.id, k -> new ConcurrentHashMap<>());
-        Session existing = sessions.get(userId);
-        Playback playback = playbackByPartyId.get(party.id);
-        if (existing != null) {
-            return new JoinResponse(userId, buildSyncPayload(party, playback, null));
+        if (emitJoined) {
+            broadcastJson(party.id, "presence", Map.of("userId", userId, "partyId", party.id, "event", "joined"));
         }
-
-        long now = System.currentTimeMillis();
-        long expected = expectedPosition(party, playback, now);
-        boolean lateJoin = expected > 0;
-        Session session = new Session(party.id, userId, missingHeader, subscribed, now, lateJoin);
-        sessions.put(userId, session);
-        displayNamesByPartyAndUser.put(party.id + ":" + userId,
-                (displayName != null && !displayName.isBlank()) ? displayName : userId);
-        metricsService.recordSession(session);
-
-        return new JoinResponse(userId, buildSyncPayload(party, playback, null));
+        return response;
     }
 
-    public void leave(String partyId, String userId) {
-        Session session = requireParticipant(partyId, userId);
-        session.leftAt = System.currentTimeMillis();
-        broadcastJson(partyId, "presence", Map.of("userId", userId, "partyId", partyId, "event", "left"));
+    public void leave(String partyId, String userId, String deviceId) {
+        Party party = getPartyOrThrow(partyId);
+        boolean fullyLeft = false;
+        synchronized (party) {
+            Session session = requireActiveParticipant(partyId, userId);
+            if (deviceId == null || deviceId.isBlank()) {
+                // Missing X-Device-Id ends the whole session immediately.
+                session.deviceIds.clear();
+                session.leftAt = System.currentTimeMillis();
+                fullyLeft = true;
+            } else {
+                session.deviceIds.remove(deviceId.trim());
+                if (session.deviceIds.isEmpty()) {
+                    session.leftAt = System.currentTimeMillis();
+                    fullyLeft = true;
+                }
+            }
+        }
+        if (fullyLeft) {
+            broadcastJson(partyId, "presence", Map.of("userId", userId, "partyId", partyId, "event", "left"));
+            sseRegistry.completeUser(partyId, userId);
+        }
     }
 
     public SseEmitter subscribeToEvents(String partyId, String userId) {
         Party party = getPartyOrThrow(partyId);
-        requireParticipant(partyId, userId);
-        SseEmitter emitter = sseRegistry.subscribe(partyId);
-        Playback playback = playbackByPartyId.get(partyId);
-        PlaybackState state = currentPlaybackState(party, playback, System.currentTimeMillis());
+        SseEmitter emitter;
+        PlaybackState state;
+        synchronized (party) {
+            requireActiveParticipant(partyId, userId);
+            Playback playback = playbackByPartyId.get(partyId);
+            synchronized (playback) {
+                state = currentPlaybackState(party, playback, System.currentTimeMillis());
+            }
+            emitter = sseRegistry.subscribe(partyId, userId);
+        }
         sseRegistry.sendTo(emitter, "playback", toJson(state));
         return emitter;
     }
@@ -224,7 +317,38 @@ public class WatchPartyService {
     }
 
     public Session requireParticipant(String partyId, String userId) {
-        getPartyOrThrow(partyId);
+        Party party = getPartyOrThrow(partyId);
+        synchronized (party) {
+            return requireActiveParticipant(partyId, userId);
+        }
+    }
+
+    public String displayNameFor(String partyId, String userId) {
+        return displayNamesByPartyAndUser.getOrDefault(partyId + ":" + userId, userId);
+    }
+
+    /** Keeps up to the last 50 chat messages per party for late joiners. */
+    public void recordRecentChat(Interaction chat) {
+        Deque<Interaction> deque = recentChatByParty.computeIfAbsent(chat.partyId(), k -> new ArrayDeque<>());
+        synchronized (deque) {
+            if (deque.size() >= MAX_RECENT_CHAT) {
+                deque.removeFirst();
+            }
+            deque.addLast(chat);
+        }
+    }
+
+    private List<Interaction> recentChat(String partyId) {
+        Deque<Interaction> deque = recentChatByParty.get(partyId);
+        if (deque == null) {
+            return List.of();
+        }
+        synchronized (deque) {
+            return List.copyOf(deque);
+        }
+    }
+
+    private Session requireActiveParticipant(String partyId, String userId) {
         if (userId == null || userId.isBlank()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "X-User-Id is required");
         }
@@ -236,8 +360,14 @@ public class WatchPartyService {
         return session;
     }
 
-    public String displayNameFor(String partyId, String userId) {
-        return displayNamesByPartyAndUser.getOrDefault(partyId + ":" + userId, userId);
+    private void validateVodPosition(long positionMs, Long durationMs) {
+        if (positionMs < 0 || (durationMs != null && positionMs > durationMs)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "positionMs out of bounds");
+        }
+    }
+
+    private static String normalizeDeviceId(String deviceId) {
+        return (deviceId == null || deviceId.isBlank()) ? "default" : deviceId.trim();
     }
 
     private Party getPartyByToken(String token) {
@@ -273,7 +403,7 @@ public class WatchPartyService {
                 playback.durationMs, now);
     }
 
-    private SyncPayload buildSyncPayload(Party party, Playback playback, Long clientPositionMs) {
+    private SyncPayload buildSyncPayload(Party party, Playback playback, Session session, Long clientPositionMs) {
         long now = System.currentTimeMillis();
         long expected = expectedPosition(party, playback, now);
         String manifestUrl = "https://cdn.example.test/" + party.contentId + "/master.m3u8";
@@ -282,13 +412,14 @@ public class WatchPartyService {
             CorrectionAction action = SyncMath.correctionAction(clientPositionMs, expected);
             correction = new Correction(action, action == CorrectionAction.SEEK ? expected : null);
         }
-        return new SyncPayload(party.mode, playback.status, expected, now, manifestUrl, correction);
+        return new SyncPayload(party.mode, playback.status, expected, now, manifestUrl, correction,
+                playback.version, session.deviceIds.size());
     }
 
     private PlaybackState currentPlaybackState(Party party, Playback playback, long now) {
         long expected = expectedPosition(party, playback, now);
         return new PlaybackState(party.mode, playback.status, playback.anchorPositionMs, expected, now,
-                playback.durationMs, playback.streamStartMs);
+                playback.durationMs, playback.streamStartMs, playback.version);
     }
 
     private void broadcastJson(String partyId, String eventName, Object payload) {

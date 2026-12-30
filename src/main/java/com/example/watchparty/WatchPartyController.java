@@ -51,8 +51,9 @@ public class WatchPartyController {
     @PostMapping("/parties")
     public ResponseEntity<CreatePartyResponse> createParty(@RequestHeader("X-User-Id") String userId,
                                                              @RequestHeader(value = "X-Subscribed", defaultValue = "false") boolean subscribed,
+                                                             @RequestHeader(value = "X-Device-Id", required = false) String deviceId,
                                                              @RequestBody CreatePartyRequest body) {
-        CreatePartyResponse response = watchPartyService.createParty(userId, subscribed, body.contentId(), body.mode());
+        CreatePartyResponse response = watchPartyService.createParty(userId, subscribed, body.contentId(), body.mode(), deviceId);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
@@ -83,14 +84,17 @@ public class WatchPartyController {
     public JoinResponse joinInvite(@PathVariable String token,
                                     @RequestHeader(value = "X-User-Id", required = false) String userId,
                                     @RequestHeader(value = "X-Subscribed", defaultValue = "false") boolean subscribed,
+                                    @RequestHeader(value = "X-Device-Id", required = false) String deviceId,
                                     @RequestBody(required = false) JoinRequest body) {
         String displayName = body == null ? null : body.displayName();
-        return watchPartyService.joinInvite(token, userId, subscribed, displayName);
+        return watchPartyService.joinInvite(token, userId, subscribed, displayName, deviceId);
     }
 
     @PostMapping("/parties/{id}/leave")
-    public ResponseEntity<Void> leave(@PathVariable String id, @RequestHeader("X-User-Id") String userId) {
-        watchPartyService.leave(id, userId);
+    public ResponseEntity<Void> leave(@PathVariable String id,
+                                      @RequestHeader("X-User-Id") String userId,
+                                      @RequestHeader(value = "X-Device-Id", required = false) String deviceId) {
+        watchPartyService.leave(id, userId, deviceId);
         return ResponseEntity.ok().build();
     }
 

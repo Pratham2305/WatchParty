@@ -61,4 +61,24 @@ class SyncMathTest {
         CorrectionAction action = SyncMath.correctionAction(10_751L, 10_000L);
         assertThat(action).isEqualTo(CorrectionAction.SEEK);
     }
+
+    @Test
+    void lateJoinExpectedPositionDiffersBetweenPlayingAndPaused() {
+        long anchorAtMs = 1_000_000L;
+        long joinAtMs = anchorAtMs + 12_000L;
+        long playingPos = SyncMath.expectedVodPositionMs(PlaybackStatus.PLAYING, 30_000L, anchorAtMs, 100_000L, joinAtMs);
+        long pausedPos = SyncMath.expectedVodPositionMs(PlaybackStatus.PAUSED, 30_000L, anchorAtMs, 100_000L, joinAtMs);
+
+        assertThat(playingPos).isEqualTo(42_000L);
+        assertThat(pausedPos).isEqualTo(30_000L);
+    }
+
+    @Test
+    void lateJoinClampsToDurationAndLiveFloorsAtZero() {
+        long vodPos = SyncMath.expectedVodPositionMs(PlaybackStatus.PLAYING, 90_000L, 0L, 100_000L, 50_000L);
+        long livePos = SyncMath.expectedLivePositionMs(10_000L, 14_999L);
+
+        assertThat(vodPos).isEqualTo(100_000L);
+        assertThat(livePos).isEqualTo(0L);
+    }
 }

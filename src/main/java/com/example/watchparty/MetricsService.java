@@ -69,14 +69,20 @@ public class MetricsService {
         double avgDwellSeconds = closed.isEmpty() ? 0.0
                 : closed.stream().mapToLong(s -> s.leftAt - s.joinedAt).average().orElse(0.0) / 1000.0;
 
-        long interactingUserCount = interactingUsers.size();
+        long interactingUserCount = snapshot.stream()
+                .map(s -> s.userId)
+                .filter(interactingUsers::contains)
+                .distinct()
+                .count();
 
         long nonSubscribedJoiners = snapshot.stream().filter(s -> !s.subscribed).map(s -> s.userId).distinct().count();
 
         Set<String> convertedUsers = ConcurrentHashMap.newKeySet();
         for (Purchase purchase : purchases) {
+            // Only count non-subscribed joiners so conversion_rate can never exceed 1.0.
             boolean qualifies = snapshot.stream().anyMatch(s ->
-                    s.userId.equals(purchase.userId())
+                    !s.subscribed
+                            && s.userId.equals(purchase.userId())
                             && s.joinedAt <= purchase.at()
                             && (purchase.at() - s.joinedAt) <= SEVEN_DAYS_MS);
             if (qualifies) {

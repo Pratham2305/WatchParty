@@ -1,5 +1,7 @@
 package com.example.watchparty;
 
+import com.example.watchparty.Models.Interaction;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -9,11 +11,22 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.concurrent.CompletableFuture;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -36,6 +49,12 @@ class WatchPartyFlowTest {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Autowired
+    private InteractionListener interactionListener;
+
+    @MockitoSpyBean
+    private SseRegistry sseRegistry;
 
     @MockitoBean
     private KafkaTemplate<String, String> kafkaTemplate;
@@ -89,7 +108,10 @@ class WatchPartyFlowTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.userId").exists())
                 .andExpect(jsonPath("$.sync.expectedPositionMs").exists())
-                .andExpect(jsonPath("$.sync.mode").value("VOD"));
+                .andExpect(jsonPath("$.sync.mode").value("VOD"))
+                .andExpect(jsonPath("$.deviceCount").value(1))
+                .andExpect(jsonPath("$.sync.deviceCount").value(1))
+                .andExpect(jsonPath("$.recentChat").isArray());
     }
 
     @Test
@@ -108,7 +130,7 @@ class WatchPartyFlowTest {
     @Test
     void joinAfterEndReturnsGone() throws Exception {
         String token = createVodParty("host4");
-        String partyId = partyIdFromToken(token, "host4");
+        String partyId = partyIdFromToken(token);
 
         mockMvc.perform(post("/api/v1/parties/" + partyId + "/end")
                         .header("X-User-Id", "host4"))
@@ -121,6 +143,370 @@ class WatchPartyFlowTest {
                                 {"displayName":"latecomer"}
                                 """))
                 .andExpect(status().isGone());
+
+        verify(sseRegistry).completeParty(partyId);
+    }
+
+    @Test
+    void playWithoutPositionResumesPausedVodAndIncrementsVersion() throws Exception {
+        String token = createVodParty("host_resume");
+        String partyId = partyIdFromToken(token);
+
+        // Seek while paused to 45s -> version 1
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_resume")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"SEEK","positionMs":45000}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.anchorPositionMs").value(45000))
+                .andExpect(jsonPath("$.status").value("PAUSED"))
+                .andExpect(jsonPath("$.version").value(1));
+
+        // PLAY without positionMs resumes at 45s -> version 2
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_resume")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.anchorPositionMs").value(45000))
+                .andExpect(jsonPath("$.status").value("PLAYING"))
+                .andExpect(jsonPath("$.version").value(2));
+
+        // PAUSE -> version 3
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_resume")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PAUSE"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PAUSED"))
+                .andExpect(jsonPath("$.version").value(3));
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync")
+                        .header("X-User-Id", "host_resume"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.version").value(3));
+    }
+
+    @Test
+    void vodSeekValidatesPresenceAndBounds() throws Exception {
+        String token = createVodParty("host_bounds");
+        String partyId = partyIdFromToken(token);
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_bounds")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"SEEK"}
+                                """))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_bounds")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"SEEK","positionMs":-1}
+                                """))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_bounds")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"SEEK","positionMs":7200001}
+                                """))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_bounds")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY","positionMs":7200001}
+                                """))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void nonHostCannotControlPlaybackOrEndParty() throws Exception {
+        String token = createVodParty("host_rbac");
+        String partyId = partyIdFromToken(token);
+
+        mockMvc.perform(post("/api/v1/invites/" + token + "/join")
+                        .header("X-User-Id", "viewer_rbac")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"Viewer"}
+                                """))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "viewer_rbac")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY"}
+                                """))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/end")
+                        .header("X-User-Id", "viewer_rbac"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void userCanRejoinAfterLeavingAndCallSync() throws Exception {
+        String token = createVodParty("host_rejoin");
+        String partyId = partyIdFromToken(token);
+
+        mockMvc.perform(post("/api/v1/invites/" + token + "/join")
+                        .header("X-User-Id", "viewer_rejoin")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"Before Leave"}
+                                """))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/leave")
+                        .header("X-User-Id", "viewer_rejoin"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync")
+                        .header("X-User-Id", "viewer_rejoin"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/api/v1/invites/" + token + "/join")
+                        .header("X-User-Id", "viewer_rejoin")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"After Rejoin"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.deviceCount").value(1));
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync")
+                        .header("X-User-Id", "viewer_rejoin"))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void hostDeviceRegisteredOnCreateAndExcludedFromJoinMetrics() throws Exception {
+        JsonNode metricsBefore = getMetrics();
+        long joinsBefore = metricsBefore.get("joins_total").asLong();
+        long uniqueBefore = metricsBefore.get("unique_joiners").asLong();
+
+        String body = mockMvc.perform(post("/api/v1/parties")
+                        .header("X-User-Id", "host_dev")
+                        .header("X-Subscribed", "true")
+                        .header("X-Device-Id", "host-laptop")
+                        .contentType("application/json")
+                        .content("""
+                                {"contentId":"mv-001","mode":"VOD"}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        String partyId = objectMapper.readTree(body).get("partyId").asText();
+
+        JsonNode metricsAfter = getMetrics();
+        assertThat(metricsAfter.get("joins_total").asLong()).isEqualTo(joinsBefore);
+        assertThat(metricsAfter.get("unique_joiners").asLong()).isEqualTo(uniqueBefore);
+
+        // Leaving with an unregistered device does not end host session.
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/leave")
+                        .header("X-User-Id", "host_dev")
+                        .header("X-Device-Id", "other-phone"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync")
+                        .header("X-User-Id", "host_dev"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.deviceCount").value(1));
+
+        // Leaving with the registered host device ends the host session.
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/leave")
+                        .header("X-User-Id", "host_dev")
+                        .header("X-Device-Id", "host-laptop"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync")
+                        .header("X-User-Id", "host_dev"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void multiDeviceJoinKeepsSingleSessionAndBroadcastsPresenceEvents() throws Exception {
+        String token = createVodParty("host_multi");
+        String partyId = partyIdFromToken(token);
+        clearInvocations(sseRegistry);
+
+        long joinsBefore = getMetrics().get("joins_total").asLong();
+
+        mockMvc.perform(post("/api/v1/invites/" + token + "/join")
+                        .header("X-User-Id", "viewer_multi")
+                        .header("X-Device-Id", "phone")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"Multi"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.deviceCount").value(1))
+                .andExpect(jsonPath("$.sync.deviceCount").value(1));
+
+        mockMvc.perform(post("/api/v1/invites/" + token + "/join")
+                        .header("X-User-Id", "viewer_multi")
+                        .header("X-Device-Id", "tv")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"Multi TV"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.deviceCount").value(2))
+                .andExpect(jsonPath("$.sync.deviceCount").value(2));
+
+        assertThat(getMetrics().get("joins_total").asLong()).isEqualTo(joinsBefore + 1);
+        verify(sseRegistry, times(1)).broadcast(eq(partyId), eq("presence"), contains("\"joined\""));
+
+        // Leave one device: user remains active, no left broadcast or SSE close.
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/leave")
+                        .header("X-User-Id", "viewer_multi")
+                        .header("X-Device-Id", "phone"))
+                .andExpect(status().isOk());
+
+        verify(sseRegistry, never()).completeUser(partyId, "viewer_multi");
+        verify(sseRegistry, never()).broadcast(eq(partyId), eq("presence"), contains("\"left\""));
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync")
+                        .header("X-User-Id", "viewer_multi"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.deviceCount").value(1));
+
+        // Leave final device: emits left presence and closes user's SSE connections.
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/leave")
+                        .header("X-User-Id", "viewer_multi")
+                        .header("X-Device-Id", "tv"))
+                .andExpect(status().isOk());
+
+        verify(sseRegistry, times(1)).broadcast(eq(partyId), eq("presence"), contains("\"left\""));
+        verify(sseRegistry, times(1)).completeUser(partyId, "viewer_multi");
+    }
+
+    @Test
+    void completeUserClosesOnlyLeavingUsersSseConnections() {
+        SseRegistry registry = new SseRegistry();
+        SseEmitter leavingEmitter = registry.subscribe("wp_sse", "u_leave");
+        SseEmitter stayingEmitter = registry.subscribe("wp_sse", "u_stay");
+
+        registry.completeUser("wp_sse", "u_leave");
+
+        // On an uninitialized SseEmitter, send() throws IllegalStateException once complete() was called,
+        // while an open emitter continues accepting events.
+        assertThatThrownBy(() -> leavingEmitter.send(SseEmitter.event().name("ping").data("x")))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatCode(() -> stayingEmitter.send(SseEmitter.event().name("ping").data("x")))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void liveSyncUsesCatalogBroadcastStartBeforeHostPlay() throws Exception {
+        String partyId = createLiveParty("host_live_sync");
+
+        String body = mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync")
+                        .header("X-User-Id", "host_live_sync"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.mode").value("LIVE"))
+                .andExpect(jsonPath("$.status").value("PAUSED"))
+                .andReturn().getResponse().getContentAsString();
+        long beforePlayPos = objectMapper.readTree(body).get("expectedPositionMs").asLong();
+        assertThat(beforePlayPos).isGreaterThan(0L);
+
+        String afterBody = mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_live_sync")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PLAYING"))
+                .andExpect(jsonPath("$.version").value(1))
+                .andReturn().getResponse().getContentAsString();
+        long afterPlayPos = objectMapper.readTree(afterBody).get("expectedPositionMs").asLong();
+        assertThat(afterPlayPos).isGreaterThanOrEqualTo(beforePlayPos);
+    }
+
+    @Test
+    void lateJoinReceivesLastFiftyChatMessagesInOrder() throws Exception {
+        String token = createVodParty("host_chat_hist");
+        String partyId = partyIdFromToken(token);
+
+        for (int i = 1; i <= 55; i++) {
+            Interaction msg = new Interaction("chat", partyId, "host_chat_hist", "host_chat_hist",
+                    "msg-" + i, System.currentTimeMillis() + i);
+            interactionListener.onMessage(objectMapper.writeValueAsString(msg));
+        }
+
+        String joinBody = mockMvc.perform(post("/api/v1/invites/" + token + "/join")
+                        .header("X-User-Id", "late_chatter")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"Late"}
+                                """))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+
+        JsonNode recentChat = objectMapper.readTree(joinBody).get("recentChat");
+        assertThat(recentChat).hasSize(50);
+        assertThat(recentChat.get(0).get("value").asText()).isEqualTo("msg-6");
+        assertThat(recentChat.get(49).get("value").asText()).isEqualTo("msg-55");
+    }
+
+    @Test
+    void rateLimitReturnsTooManyRequestsAfterFiveInteractions() throws Exception {
+        String token = createVodParty("host_rl");
+        String partyId = partyIdFromToken(token);
+
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(post("/api/v1/parties/" + partyId + "/reactions")
+                            .header("X-User-Id", "host_rl")
+                            .contentType("application/json")
+                            .content("""
+                                    {"emoji":"🔥"}
+                                    """))
+                    .andExpect(status().isAccepted());
+        }
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/chat")
+                        .header("X-User-Id", "host_rl")
+                        .contentType("application/json")
+                        .content("""
+                                {"text":"sixth message"}
+                                """))
+                .andExpect(status().isTooManyRequests());
+    }
+
+    @Test
+    void kafkaFailureReturnsServiceUnavailable() throws Exception {
+        String token = createVodParty("host_kfail");
+        String partyId = partyIdFromToken(token);
+        when(kafkaTemplate.send(anyString(), anyString(), anyString()))
+                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/reactions")
+                        .header("X-User-Id", "host_kfail")
+                        .contentType("application/json")
+                        .content("""
+                                {"emoji":"🔥"}
+                                """))
+                .andExpect(status().isServiceUnavailable());
+    }
+
+    private JsonNode getMetrics() throws Exception {
+        String body = mockMvc.perform(get("/api/v1/metrics"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        return objectMapper.readTree(body);
     }
 
     private String createVodParty(String hostId) throws Exception {
@@ -149,7 +535,7 @@ class WatchPartyFlowTest {
         return objectMapper.readTree(body).get("partyId").asText();
     }
 
-    private String partyIdFromToken(String token, String hostId) throws Exception {
+    private String partyIdFromToken(String token) throws Exception {
         String body = mockMvc.perform(get("/api/v1/invites/" + token))
                 .andReturn().getResponse().getContentAsString();
         return objectMapper.readTree(body).get("partyId").asText();

@@ -7,12 +7,16 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Validates reactions and chat messages, then publishes them to Kafka for the
- * {@link InteractionListener} to fan out to metrics and SSE subscribers.
+ * Validates reactions and chat messages, enforces a per-user sliding-window rate limit,
+ * then publishes them to Kafka for {@link InteractionListener} to fan out.
  */
 @Service
 public class InteractionService {
@@ -21,10 +25,13 @@ public class InteractionService {
     private static final Set<String> ALLOWED_EMOJI = Set.of("\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02",
             "\uD83D\uDE2E", "\uD83D\uDE22", "\uD83D\uDD25");
     private static final int MAX_CHAT_LENGTH = 280;
+    private static final int RATE_LIMIT_MAX = 5;
+    private static final long RATE_LIMIT_WINDOW_MS = 5_000L;
 
     private final WatchPartyService watchPartyService;
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final ObjectMapper objectMapper;
+    private final Map<String, Deque<Long>> interactionTimestamps = new ConcurrentHashMap<>();
 
     public InteractionService(WatchPartyService watchPartyService, KafkaTemplate<String, String> kafkaTemplate,
                                ObjectMapper objectMapper) {
@@ -38,6 +45,7 @@ public class InteractionService {
         if (emoji == null || !ALLOWED_EMOJI.contains(emoji)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported emoji");
         }
+        checkRateLimit(partyId, userId);
         publish("reaction", partyId, userId, emoji);
     }
 
@@ -47,7 +55,23 @@ public class InteractionService {
         if (trimmed.isEmpty() || trimmed.length() > MAX_CHAT_LENGTH) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chat text must be 1-280 characters");
         }
+        checkRateLimit(partyId, userId);
         publish("chat", partyId, userId, trimmed);
+    }
+
+    private void checkRateLimit(String partyId, String userId) {
+        long now = System.currentTimeMillis();
+        String key = partyId + ":" + userId;
+        Deque<Long> window = interactionTimestamps.computeIfAbsent(key, k -> new ArrayDeque<>());
+        synchronized (window) {
+            while (!window.isEmpty() && (now - window.peekFirst()) >= RATE_LIMIT_WINDOW_MS) {
+                window.removeFirst();
+            }
+            if (window.size() >= RATE_LIMIT_MAX) {
+                throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "Rate limit exceeded");
+            }
+            window.addLast(now);
+        }
     }
 
     private void publish(String type, String partyId, String userId, String value) {

@@ -13,7 +13,7 @@ spring:
         max.block.ms: 3000
         request.timeout.ms: 3000
     consumer:
-      group-id: watchparty
+      group-id: watchparty-${INSTANCE_ID:${random.uuid}}
       auto-offset-reset: latest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer

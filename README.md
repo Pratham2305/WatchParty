@@ -6,17 +6,23 @@ time over Server-Sent Events. Everything is in-memory — there is no database.
 
 ## What is mocked
 
-- **Catalog** — a hardcoded list of 2 VOD titles and 1 LIVE title (`WatchPartyService.CATALOG`).
+- **Catalog** — a hardcoded list of 2 VOD titles and 1 LIVE title (`WatchPartyService.CATALOG`). The LIVE title carries a simulated `broadcastStartMs` (60s before startup) so `/sync` returns the live-edge position even before the host presses `PLAY`.
 - **CDN** — `manifestUrl` is a templated string (`https://cdn.example.test/{contentId}/master.m3u8`), not a real stream.
 - **Auth** — identity is trusted request headers (`X-User-Id`, `X-Subscribed`), no tokens or sessions.
-- **Purchases** — `POST /webhooks/subscription-purchased` is a stand-in for a real billing webhook.
+- **Purchases** — `POST /api/v1/webhooks/subscription-purchased` is a stand-in for a real billing webhook.
 
 ## Quick start
 
 ```bash
 docker compose up -d        # starts a single-broker Kafka (KRaft mode) on localhost:9092
 ./mvnw spring-boot:run       # starts the app on localhost:8080
-./demo/demo.sh                # runs the end-to-end demo (requires curl + jq)
+./demo/demo.sh               # runs the end-to-end demo (requires curl + jq)
+```
+
+To run multiple instances against the same Kafka broker, set `INSTANCE_ID` so each pod gets its own consumer group (defaults to a random UUID):
+
+```bash
+INSTANCE_ID=pod-1 ./mvnw spring-boot:run
 ```
 
 Run tests with:
@@ -25,49 +31,52 @@ Run tests with:
 ./mvnw test
 ```
 
-## Identity model (dev only)
+## Identity & device model (dev only)
 
 - `X-User-Id`: required for every call except joining an invite.
 - `X-Subscribed: true|false`: trusted as-is; only subscribers can create parties.
-- Joining an invite without `X-User-Id` creates a guest with id `guest-<8 chars>`; the
-  guest must send that id as `X-User-Id` on subsequent calls.
-- `X-Device-Id` is accepted but ignored; a second device joining with the same
-  `X-User-Id` returns the existing session (one session per user per party).
+- **Assumption:** non-subscribed guests may watch a party when invited via a share token.
+- Joining an invite without `X-User-Id` creates a guest with id `guest-<8 chars>`; the guest must send that id as `X-User-Id` on subsequent calls.
+- `X-Device-Id` (optional) is tracked per session:
+  - Accepted on party creation (`POST /api/v1/parties`) to register the host's device.
+  - On party creation and invite join, a missing/blank header defaults to `"default"`.
+  - A second device joining with the same `X-User-Id` stays inside the same active logical session (does not double-count `joins_total` or `unique_joiners`). `deviceCount` is returned on `JoinResponse` and `SyncPayload`.
+  - On `POST /api/v1/parties/{id}/leave`, sending `X-Device-Id` removes only that device; the session closes, emits `presence` `"left"`, and closes the user's SSE streams only once the last device leaves. A missing/blank `X-Device-Id` ends the whole session immediately.
+  - If a user previously left and joins again, a fresh session is created (recomputing `lateJoin`).
 
 ## Endpoints
 
+All paths are under `/api/v1`.
+
 | Method | Path | Who | Notes |
 |---|---|---|---|
-| GET | `/api/v1/catalog/search?q=` | any | Filters the mock catalog |
-| POST | `/api/v1/parties` | subscriber | `{contentId, mode}`; host auto-joins |
-| POST | `/api/v1/parties/{id}/playback` | host | `{action, positionMs?}`; 400 on LIVE pause/seek, 409 if ended |
-| GET | `/api/v1/parties/{id}/sync?clientPositionMs=` | participant | Current/expected position + drift correction |
-| POST | `/api/v1/parties/{id}/end` | host | Ends the party, closes sessions, emits `party.ended` |
-| GET | `/api/v1/invites/{token}` | any | Invite preview; counts as a link preview |
-| POST | `/api/v1/invites/{token}/join` | any | `{displayName}`; idempotent per user |
-| POST | `/api/v1/parties/{id}/leave` | participant | Marks the session as left |
-| POST | `/api/v1/parties/{id}/reactions` | participant | `{emoji}`; 503 if Kafka is unreachable |
-| POST | `/api/v1/parties/{id}/chat` | participant | `{text}`, max 280 chars; 503 if Kafka is unreachable |
-| GET | `/api/v1/parties/{id}/events` | participant | SSE stream |
-| POST | `/api/v1/webhooks/subscription-purchased` | any (demo) | `{userId, planId}`; deduplicated |
-| GET | `/api/v1/metrics` | any | KPIs |
+| GET | `/catalog/search?q=` | any | Filters the mock catalog |
+| POST | `/parties` | subscriber | `{contentId, mode}`; optional `X-Device-Id`; host auto-joins (excluded from join metrics) |
+| POST | `/parties/{id}/playback` | host | `{action, positionMs?}`; increments `version`; VOD `PLAY` without `positionMs` resumes from paused/expected position; `400` on LIVE pause/seek, missing `SEEK` `positionMs`, or out-of-bounds VOD `positionMs`; `409` if ended |
+| GET | `/parties/{id}/sync?clientPositionMs=` | participant | Current/expected position, `version`, `deviceCount`, and drift correction |
+| POST | `/parties/{id}/end` | host | Idempotent; ends the party, clears devices, closes sessions, emits `party.ended`, and completes all SSE streams |
+| GET | `/invites/{token}` | any | Invite preview; counts as a link preview; `410` if ended |
+| POST | `/invites/{token}/join` | any | `{displayName}`; optional `X-Device-Id`; returns `sync`, `deviceCount`, and `recentChat` (last 50 messages); emits `presence` `"joined"` on new logical session; `410` if ended |
+| POST | `/parties/{id}/leave` | participant | Optional `X-Device-Id`; closes session & user SSE streams when last device leaves (or immediately if header omitted) |
+| POST | `/parties/{id}/reactions` | participant | `{emoji}`; rate-limited (`429` above 5 interactions/5s per user per party); `503` if Kafka is unreachable |
+| POST | `/parties/{id}/chat` | participant | `{text}`, max 280 chars; shares the 5/5s rate limit (`429`); `503` if Kafka is unreachable |
+| GET | `/parties/{id}/events` | participant | SSE stream with 15s `:ping` heartbeat comments, immediate `playback` snapshot, and clean close on full leave or `party.ended` |
+| POST | `/webhooks/subscription-purchased` | any (demo) | `{userId, planId}`; deduplicated by `(userId, planId)` |
+| GET | `/metrics` | any | KPIs (host excluded from join counts/shares; `conversion_rate` numerator counts only non-subscribed joiners) |
+
+## Playback versioning
+
+`PlaybackState` and `SyncPayload` include a monotonically increasing `version` incremented on every `PLAY`, `PAUSE`, or `SEEK` transition. Clients should discard any SSE event or sync response whose `version` is older than the latest version they have applied.
 
 ## Assumptions and limitations
 
-- In-memory storage: all state is lost on restart; single instance only (no shared state
-  across replicas, no sticky-session requirement handled).
-- `X-Subscribed` and `X-User-Id` are trusted as-is — there is no real authentication.
-- A party's `mode` in `POST /parties` must match the mode of the looked-up catalog entry,
-  or the request is rejected with 400.
-- `displayName` from an invite join is stored only in memory per `(partyId, userId)` and
-  used as the `displayName` on reaction/chat events; the host's own display name is its
-  `userId` (hosts don't submit a display name).
-- SSE has no replay buffer and no heartbeat; on reconnect, a client is expected to call
-  `/sync` again to catch up.
-- Kafka is used only for reactions and chat — playback and presence events are broadcast
-  directly over SSE without going through Kafka.
-- `spring.kafka.producer.properties.max.block.ms` is set to 3000 in `application.yml`.
-  Without it, `KafkaProducer.send()` itself can block for up to 60s (the Kafka client
-  default) when the broker is unreachable, before `InteractionService`'s own
-  `.get(3, SECONDS)` timeout even starts — so the 503 path would be slow instead of
-  fast. This keeps "Kafka unreachable" failures fast and predictable.
+- **In-memory storage:** all state is lost on restart; single instance only (no shared state across replicas).
+- **Non-subscribed guests:** assumed allowed to watch via invite link without purchasing a subscription.
+- **No real auth:** `X-Subscribed` and `X-User-Id` are trusted as-is.
+- **Mode matching:** `mode` in `POST /api/v1/parties` must match the catalog entry, or `400` is returned.
+- **Disconnect without leave:** closing a browser/app without calling `/leave` is not reflected in presence or dwell time (dead SSE connections are only cleaned up via the 15s heartbeat).
+- **Guest conversion attribution:** a guest who later subscribes under a new `userId` is not attributed in `subscription_conversions`.
+- **Invite hygiene:** invites have no expiry, revocation, or participant cap.
+- **Display names:** stored in memory per `(partyId, userId)`; the host's display name defaults to its `userId`.
+- **SSE replay:** no full event replay buffer; joiners receive the last 50 chat messages in `JoinResponse.recentChat`, and clients call `/sync` after reconnect.
+- **Kafka scope & fail-fast:** Kafka is used only for reactions and chat (playback and presence go directly over SSE). Consumer `group-id` is `watchparty-${INSTANCE_ID:${random.uuid}}` so every instance fans out all interactions to its local SSE clients. Producer `max.block.ms` and `request.timeout.ms` are set to `3000` so Kafka outages return `503` quickly.

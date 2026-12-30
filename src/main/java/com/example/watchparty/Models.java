@@ -1,5 +1,9 @@
 package com.example.watchparty;
 
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
 /**
  * Container for the plain data classes used across the watch party service.
  * Kept as nested types in one file to avoid a separate model package.
@@ -30,12 +34,18 @@ public final class Models {
         public String title;
         public Mode mode;
         public Long durationMs;
+        public Long broadcastStartMs;
 
         public CatalogItem(String contentId, String title, Mode mode, Long durationMs) {
+            this(contentId, title, mode, durationMs, null);
+        }
+
+        public CatalogItem(String contentId, String title, Mode mode, Long durationMs, Long broadcastStartMs) {
             this.contentId = contentId;
             this.title = title;
             this.mode = mode;
             this.durationMs = durationMs;
+            this.broadcastStartMs = broadcastStartMs;
         }
     }
 
@@ -45,10 +55,10 @@ public final class Models {
         public String hostId;
         public String contentId;
         public Mode mode;
-        public PartyStatus status;
+        public volatile PartyStatus status;
         public String shareToken;
         public long createdAt;
-        public Long endedAt;
+        public volatile Long endedAt;
 
         public Party(String id, String hostId, String contentId, Mode mode, String shareToken, long createdAt) {
             this.id = id;
@@ -68,6 +78,7 @@ public final class Models {
         public long anchorAtMs;
         public Long streamStartMs;
         public Long durationMs;
+        public long version = 0;
 
         public Playback(PlaybackStatus status, long anchorPositionMs, long anchorAtMs, Long streamStartMs, Long durationMs) {
             this.status = status;
@@ -78,15 +89,16 @@ public final class Models {
         }
     }
 
-    /** One user's membership in one party; a user has at most one session per party. */
+    /** One user's membership in one party; a user has at most one active session per party. */
     public static class Session {
         public String partyId;
         public String userId;
         public boolean guest;
         public boolean subscribed;
         public long joinedAt;
-        public Long leftAt;
+        public volatile Long leftAt;
         public boolean lateJoin;
+        public final Set<String> deviceIds = ConcurrentHashMap.newKeySet();
 
         public Session(String partyId, String userId, boolean guest, boolean subscribed, long joinedAt, boolean lateJoin) {
             this.partyId = partyId;
@@ -110,14 +122,20 @@ public final class Models {
     public record Correction(CorrectionAction action, Long targetMs) {
     }
 
-    /** Full sync payload returned to a client on join, late join, or on-demand sync. */
+    /**
+     * Full sync payload returned to a client on join, late join, or on-demand sync.
+     * Clients should drop responses whose {@code version} is older than the latest applied version.
+     */
     public record SyncPayload(Mode mode, PlaybackStatus status, long expectedPositionMs, long serverTimeMs,
-                               String manifestUrl, Correction correction) {
+                               String manifestUrl, Correction correction, long version, int deviceCount) {
     }
 
-    /** Snapshot of playback state returned after a host action. */
+    /**
+     * Snapshot of playback state returned after a host action or pushed over SSE.
+     * Clients should drop events whose {@code version} is older than the latest applied version.
+     */
     public record PlaybackState(Mode mode, PlaybackStatus status, long anchorPositionMs, long expectedPositionMs,
-                                 long serverTimeMs, Long durationMs, Long streamStartMs) {
+                                 long serverTimeMs, Long durationMs, Long streamStartMs, long version) {
     }
 
     /** Response returned when a party is created. */
@@ -129,6 +147,6 @@ public final class Models {
     }
 
     /** Response returned after joining via an invite link. */
-    public record JoinResponse(String userId, SyncPayload sync) {
+    public record JoinResponse(String userId, SyncPayload sync, int deviceCount, List<Interaction> recentChat) {
     }
 }

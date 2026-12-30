@@ -111,7 +111,11 @@ public class WatchPartyService {
         synchronized (party) {
             requireActive(party);
             requireHost(party, userId);
+            requireActiveParticipant(partyId, userId);
 
+            if (action == null) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "action is required");
+            }
             if (party.mode == Mode.LIVE && (action == PlaybackActionType.PAUSE || action == PlaybackActionType.SEEK)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "LIVE parties cannot be paused or seeked");
             }
@@ -125,6 +129,7 @@ public class WatchPartyService {
                             playback.streamStartMs = now;
                         }
                         playback.status = PlaybackStatus.PLAYING;
+                        playback.started = true;
                     }
                 } else {
                     switch (action) {
@@ -142,6 +147,7 @@ public class WatchPartyService {
                             playback.anchorPositionMs = pos;
                             playback.anchorAtMs = now;
                             playback.status = PlaybackStatus.PLAYING;
+                            playback.started = true;
                         }
                         case PAUSE -> {
                             long expected = SyncMath.expectedVodPositionMs(playback.status, playback.anchorPositionMs,
@@ -238,11 +244,10 @@ public class WatchPartyService {
                 activeSession = existing;
             } else {
                 long now = System.currentTimeMillis();
-                long expected;
+                boolean lateJoin;
                 synchronized (playback) {
-                    expected = expectedPosition(party, playback, now);
+                    lateJoin = playback.started && expectedPosition(party, playback, now) > 0;
                 }
-                boolean lateJoin = expected > 0;
                 Session session = new Session(party.id, userId, missingHeader, subscribed, now, lateJoin);
                 session.deviceIds.add(normalizedDevice);
                 sessions.put(userId, session);
@@ -251,7 +256,9 @@ public class WatchPartyService {
                 } else {
                     displayNamesByPartyAndUser.putIfAbsent(party.id + ":" + userId, userId);
                 }
-                metricsService.recordSession(session);
+                if (!userId.equals(party.hostId)) {
+                    metricsService.recordSession(session);
+                }
                 activeSession = session;
                 emitJoined = true;
             }

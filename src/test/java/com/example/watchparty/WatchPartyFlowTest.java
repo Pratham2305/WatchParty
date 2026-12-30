@@ -502,6 +502,217 @@ class WatchPartyFlowTest {
                 .andExpect(status().isServiceUnavailable());
     }
 
+    @Test
+    void chatMessageDeliveredThroughListenerBroadcastsToSse() throws Exception {
+        String token = createVodParty("host_chat_sse");
+        String partyId = partyIdFromToken(token);
+        clearInvocations(sseRegistry);
+
+        Interaction msg = new Interaction("chat", partyId, "host_chat_sse", "host_chat_sse",
+                "hello sse", System.currentTimeMillis());
+        interactionListener.onMessage(objectMapper.writeValueAsString(msg));
+
+        verify(sseRegistry).broadcast(eq(partyId), eq("chat"), contains("hello sse"));
+    }
+
+    @Test
+    void playbackActionBroadcastsPlaybackEventToSse() throws Exception {
+        String token = createVodParty("host_pb_sse");
+        String partyId = partyIdFromToken(token);
+        clearInvocations(sseRegistry);
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_pb_sse")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY","positionMs":1000}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.version").value(1));
+
+        verify(sseRegistry).broadcast(eq(partyId), eq("playback"), contains("\"version\":1"));
+    }
+
+    @Test
+    void outsidersCannotReadEventsOrSendInteractions() throws Exception {
+        String token = createVodParty("host_outsider");
+        String partyId = partyIdFromToken(token);
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/events")
+                        .header("X-User-Id", "outsider"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/chat")
+                        .header("X-User-Id", "outsider")
+                        .contentType("application/json")
+                        .content("""
+                                {"text":"intruder"}
+                                """))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/reactions")
+                        .header("X-User-Id", "outsider")
+                        .contentType("application/json")
+                        .content("""
+                                {"emoji":"🔥"}
+                                """))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void syncReturnsSeekCorrectionWhenDriftedAndNoneWithinTolerance() throws Exception {
+        String token = createVodParty("host_drift");
+        String partyId = partyIdFromToken(token);
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_drift")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"SEEK","positionMs":50000}
+                                """))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync?clientPositionMs=49500")
+                        .header("X-User-Id", "host_drift"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.correction.action").value("NONE"));
+
+        mockMvc.perform(get("/api/v1/parties/" + partyId + "/sync?clientPositionMs=10000")
+                        .header("X-User-Id", "host_drift"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.correction.action").value("SEEK"))
+                .andExpect(jsonPath("$.correction.targetMs").value(50000));
+    }
+
+    @Test
+    void playbackAfterEndReturnsConflict() throws Exception {
+        String token = createVodParty("host_ended_pb");
+        String partyId = partyIdFromToken(token);
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/end")
+                        .header("X-User-Id", "host_ended_pb"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_ended_pb")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY"}
+                                """))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void emptyPlaybackBodyReturnsBadRequestOnVodAndLive() throws Exception {
+        String vodToken = createVodParty("host_empty_vod");
+        String vodPartyId = partyIdFromToken(vodToken);
+        String livePartyId = createLiveParty("host_empty_live");
+
+        mockMvc.perform(post("/api/v1/parties/" + vodPartyId + "/playback")
+                        .header("X-User-Id", "host_empty_vod")
+                        .contentType("application/json")
+                        .content("{}"))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/api/v1/parties/" + livePartyId + "/playback")
+                        .header("X-User-Id", "host_empty_live")
+                        .contentType("application/json")
+                        .content("{}"))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(get("/api/v1/parties/" + livePartyId + "/sync")
+                        .header("X-User-Id", "host_empty_live"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.version").value(0));
+    }
+
+    @Test
+    void hostWhoLeftCannotControlPlaybackAndRejoinIsExcludedFromJoinMetrics() throws Exception {
+        String token = createVodParty("host_left_pb");
+        String partyId = partyIdFromToken(token);
+
+        long joinsBefore = getMetrics().get("joins_total").asLong();
+        long uniqueBefore = getMetrics().get("unique_joiners").asLong();
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/leave")
+                        .header("X-User-Id", "host_left_pb"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_left_pb")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY"}
+                                """))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/api/v1/invites/" + token + "/join")
+                        .header("X-User-Id", "host_left_pb")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"Host Back"}
+                                """))
+                .andExpect(status().isOk());
+
+        JsonNode metricsAfter = getMetrics();
+        assertThat(metricsAfter.get("joins_total").asLong()).isEqualTo(joinsBefore);
+        assertThat(metricsAfter.get("unique_joiners").asLong()).isEqualTo(uniqueBefore);
+
+        mockMvc.perform(post("/api/v1/parties/" + partyId + "/playback")
+                        .header("X-User-Id", "host_left_pb")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY"}
+                                """))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void lateJoinOnlyCountsAfterPlaybackHasStarted() throws Exception {
+        // 1. Paused, never-played VOD after SEEK is NOT a late join.
+        String vodToken = createVodParty("host_late_vod");
+        String vodPartyId = partyIdFromToken(vodToken);
+        mockMvc.perform(post("/api/v1/parties/" + vodPartyId + "/playback")
+                        .header("X-User-Id", "host_late_vod")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"SEEK","positionMs":30000}
+                                """))
+                .andExpect(status().isOk());
+
+        double lateCountBefore = lateJoinCount(getMetrics());
+        mockMvc.perform(post("/api/v1/invites/" + vodToken + "/join")
+                        .header("X-User-Id", "viewer_before_play")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"Early"}
+                                """))
+                .andExpect(status().isOk());
+        assertThat(lateJoinCount(getMetrics())).isEqualTo(lateCountBefore);
+
+        // 2. After host presses PLAY, joining past position 0 IS a late join.
+        mockMvc.perform(post("/api/v1/parties/" + vodPartyId + "/playback")
+                        .header("X-User-Id", "host_late_vod")
+                        .contentType("application/json")
+                        .content("""
+                                {"action":"PLAY","positionMs":30000}
+                                """))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/invites/" + vodToken + "/join")
+                        .header("X-User-Id", "viewer_after_play")
+                        .contentType("application/json")
+                        .content("""
+                                {"displayName":"Late"}
+                                """))
+                .andExpect(status().isOk());
+        assertThat(lateJoinCount(getMetrics())).isEqualTo(lateCountBefore + 1);
+    }
+
+    private double lateJoinCount(JsonNode metrics) {
+        return Math.round(metrics.get("late_join_share").asDouble() * metrics.get("joins_total").asLong());
+    }
+
     private JsonNode getMetrics() throws Exception {
         String body = mockMvc.perform(get("/api/v1/metrics"))
                 .andExpect(status().isOk())

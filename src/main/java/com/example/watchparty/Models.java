@@ -79,6 +79,7 @@ public final class Models {
         public Long streamStartMs;
         public Long durationMs;
         public long version = 0;
+        public boolean started = false;
 
         public Playback(PlaybackStatus status, long anchorPositionMs, long anchorAtMs, Long streamStartMs, Long durationMs) {
             this.status = status;

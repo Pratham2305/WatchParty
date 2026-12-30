@@ -17,6 +17,7 @@ A Spring Boot backend for a synchronized "watch together" experience: create a p
 
 - **Catalog** — a hardcoded list of 2 VOD titles and 1 LIVE title (`WatchPartyService.CATALOG`). The LIVE title carries a simulated `broadcastStartMs` (60s before startup) so `/sync` returns the live-edge position even before the host presses `PLAY`.
 - **CDN** — `manifestUrl` is a templated string (`https://cdn.example.test/{contentId}/master.m3u8`), not a real stream.
+- **Share link** — `shareLink` is a templated URL (`https://watchparty.example.test/invite/{token}`), not a real frontend route.
 - **Auth** — identity is trusted request headers (`X-User-Id`, `X-Subscribed`), no tokens or sessions.
 - **Purchases** — `POST /api/v1/webhooks/subscription-purchased` is a stand-in for a real billing webhook.
 
@@ -81,7 +82,8 @@ All paths are under `/api/v1`.
 
 ## Assumptions and limitations
 
-- **In-memory storage:** all state is lost on restart, and party/playback/session state is not shared across instances (though Kafka fan-out already uses per-instance consumer groups via `INSTANCE_ID`).
+- **In-memory storage & unbounded growth:** all state is lost on restart, and ended parties, sessions, chat history (capped at 50 per party), and rate-limit windows are never evicted. Party/playback/session state is not shared across instances (though Kafka fan-out already uses per-instance consumer groups via `INSTANCE_ID`).
+- **Per-user SSE streams:** `GET /api/v1/events` is keyed by `X-User-Id` (not `X-Device-Id`), so SSE streams close only when a user's last device leaves or when the party ends.
 - **Non-subscribed guests:** assumed allowed to watch via invite link without purchasing a subscription.
 - **No real auth:** `X-Subscribed` and `X-User-Id` are trusted as-is.
 - **Mode matching:** `mode` in `POST /api/v1/parties` must match the catalog entry, or `400` is returned.
@@ -90,7 +92,7 @@ All paths are under `/api/v1`.
 - **Invite hygiene:** invites have no expiry, revocation, or participant cap.
 - **Display names:** stored in memory per `(partyId, userId)`; the host's display name defaults to its `userId`.
 - **SSE replay:** no full event replay buffer; joiners receive the last 50 chat messages in `JoinResponse.recentChat`, and clients call `/sync` after reconnect.
-- **Kafka scope & fail-fast:** Kafka is used only for reactions and chat (playback and presence go directly over SSE). Consumer `group-id` is `watchparty-${INSTANCE_ID:${random.uuid}}` so every instance fans out all interactions to its local SSE clients. Producer `max.block.ms` and `request.timeout.ms` are set to `3000` so Kafka outages return `503` quickly.
+- **Kafka scope & fail-fast:** Kafka is used only for reactions and chat (playback and presence go directly over SSE). Consumer `group-id` is `watchparty-${INSTANCE_ID:${random.uuid}}` so every instance fans out all interactions to its local SSE clients. Producer `max.block.ms: 2500`, `request.timeout.ms: 2000`, and `delivery.timeout.ms: 2500` ensure Kafka outages fail fast with `503` without delivering "failed" messages later on background retry.
 
 ## Design documentation
 

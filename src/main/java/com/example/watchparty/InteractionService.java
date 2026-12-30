@@ -2,6 +2,8 @@ package com.example.watchparty;
 
 import com.example.watchparty.Models.Interaction;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
@@ -21,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 @Service
 public class InteractionService {
 
+    private static final Logger log = LoggerFactory.getLogger(InteractionService.class);
     private static final String TOPIC = "wp.interactions";
     private static final Set<String> ALLOWED_EMOJI = Set.of("\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02",
             "\uD83D\uDE2E", "\uD83D\uDE22", "\uD83D\uDD25");
@@ -81,6 +84,7 @@ public class InteractionService {
             String json = objectMapper.writeValueAsString(interaction);
             kafkaTemplate.send(TOPIC, partyId, json).get(3, TimeUnit.SECONDS);
         } catch (Exception e) {
+            log.warn("Failed to publish {} event for party {}", type, partyId, e);
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Kafka unreachable");
         }
     }

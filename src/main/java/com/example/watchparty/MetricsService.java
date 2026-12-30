@@ -27,7 +27,7 @@ public class MetricsService {
     private final AtomicLong chatTotal = new AtomicLong();
 
     private final List<Session> sessions = new CopyOnWriteArrayList<>();
-    private final Set<String> interactingUsers = ConcurrentHashMap.newKeySet();
+    private final Set<String> interactingByPartyAndUser = ConcurrentHashMap.newKeySet();
     private final List<Purchase> purchases = new CopyOnWriteArrayList<>();
     private final Set<String> purchaseDedupeKeys = ConcurrentHashMap.newKeySet();
 
@@ -43,8 +43,8 @@ public class MetricsService {
         sessions.add(session);
     }
 
-    public void recordInteraction(String userId, String type) {
-        interactingUsers.add(userId);
+    public void recordInteraction(String partyId, String userId, String type) {
+        interactingByPartyAndUser.add(partyId + ":" + userId);
         if ("reaction".equals(type)) {
             reactionsTotal.incrementAndGet();
         } else if ("chat".equals(type)) {
@@ -70,8 +70,8 @@ public class MetricsService {
                 : closed.stream().mapToLong(s -> s.leftAt - s.joinedAt).average().orElse(0.0) / 1000.0;
 
         long interactingUserCount = snapshot.stream()
+                .filter(s -> interactingByPartyAndUser.contains(s.partyId + ":" + s.userId))
                 .map(s -> s.userId)
-                .filter(interactingUsers::contains)
                 .distinct()
                 .count();
 

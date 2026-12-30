@@ -62,7 +62,7 @@ class MetricsServiceTest {
         MetricsService metrics = new MetricsService();
         metrics.recordSession(new Session("wp_1", "u1", false, true, 0L, false));
         metrics.recordSession(new Session("wp_1", "u2", false, true, 0L, false));
-        metrics.recordInteraction("u1", "reaction");
+        metrics.recordInteraction("wp_1", "u1", "reaction");
 
         Map<String, Object> result = metrics.computeMetrics();
         assertThat((Double) result.get("interaction_rate")).isEqualTo(0.5);
@@ -114,13 +114,26 @@ class MetricsServiceTest {
         metrics.recordSession(new Session("wp_1", "viewerA", false, false, 0L, false));
         metrics.recordSession(new Session("wp_1", "guest1", true, false, 0L, false));
         // Host is not recorded as a join session.
-        metrics.recordInteraction("host1", "reaction");
-        metrics.recordInteraction("viewerA", "chat");
+        metrics.recordInteraction("wp_1", "host1", "reaction");
+        metrics.recordInteraction("wp_1", "viewerA", "chat");
 
         Map<String, Object> result = metrics.computeMetrics();
         assertThat(result.get("interacting_users")).isEqualTo(1L);
         assertThat((Double) result.get("interaction_rate")).isEqualTo(0.5);
         assertThat(result.get("reactions_total")).isEqualTo(1L);
+        assertThat(result.get("chat_total")).isEqualTo(1L);
+    }
+
+    @Test
+    void interactionInOnePartyDoesNotCountAsInteractingInAnotherParty() {
+        MetricsService metrics = new MetricsService();
+        // User joined wp_2 silently, but only interacted in wp_1 (where they were host).
+        metrics.recordSession(new Session("wp_2", "hostA", false, true, 0L, false));
+        metrics.recordInteraction("wp_1", "hostA", "chat");
+
+        Map<String, Object> result = metrics.computeMetrics();
+        assertThat(result.get("interacting_users")).isEqualTo(0L);
+        assertThat((Double) result.get("interaction_rate")).isEqualTo(0.0);
         assertThat(result.get("chat_total")).isEqualTo(1L);
     }
 }

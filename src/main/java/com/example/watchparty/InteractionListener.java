@@ -28,7 +28,7 @@ public class InteractionListener {
     @KafkaListener(topics = "wp.interactions", groupId = "${spring.kafka.consumer.group-id}")
     public void onMessage(String json) throws Exception {
         Interaction interaction = objectMapper.readValue(json, Interaction.class);
-        metricsService.recordInteraction(interaction.userId(), interaction.type());
+        metricsService.recordInteraction(interaction.partyId(), interaction.userId(), interaction.type());
         if ("chat".equals(interaction.type())) {
             watchPartyService.recordRecentChat(interaction);
         }

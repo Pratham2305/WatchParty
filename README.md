@@ -1,8 +1,17 @@
 # Watch Party
 
-A small Spring Boot backend for a "watch together" feature: create a party around a piece
-of content, invite people to join, keep playback in sync, and send reactions/chat in real
-time over Server-Sent Events. Everything is in-memory — there is no database.
+A Spring Boot backend for a synchronized "watch together" experience: create a party around VOD or LIVE content, invite viewers via shareable links, keep playback in sync with drift correction, track multi-device sessions, and stream reactions/chat in real time over Kafka and Server-Sent Events (SSE). Everything is stored in memory — there is no database.
+
+> See [docs/DESIGN.md](docs/DESIGN.md) for architecture diagrams (current prototype & target multi-pod design), core flows, key trade-offs, and host-disconnect handling.
+
+## Key features
+
+- **Party & invite lifecycle** — subscriber-gated party creation, shareable invite tokens with link preview, guest joins, and clean shutdown (`410 Gone` after end).
+- **Synchronized VOD & LIVE playback** — server-anchored timeline, versioned `PLAY`/`PAUSE`/`SEEK` transitions, `±750ms` drift correction, and `5s` live-edge lag.
+- **Late joins & chat history** — join responses include the current `sync` payload (plus `lateJoin` tracking) and the last 50 chat messages (`recentChat`).
+- **Multi-device sessions** — optional `X-Device-Id` tracking keeps one logical session per `(partyId, userId)` across devices and closes it only when the last device leaves.
+- **Real-time social interactions** — reactions (6-emoji allow-list) and chat (max 280 chars) published through Kafka (`wp.interactions`), rate-limited (`5 / 5s`), and fanned out over SSE with 15s `:ping` heartbeats.
+- **Metrics & attribution** — `GET /api/v1/metrics` computes participation, dwell time, interaction rate, and deduped 7-day subscription conversions.
 
 ## What is mocked
 
@@ -12,6 +21,8 @@ time over Server-Sent Events. Everything is in-memory — there is no database.
 - **Purchases** — `POST /api/v1/webhooks/subscription-purchased` is a stand-in for a real billing webhook.
 
 ## Quick start
+
+**Prerequisites:** Java `21`, Docker (for local Kafka). Optional: `curl` and `jq` for the demo script.
 
 ```bash
 docker compose up -d        # starts a single-broker Kafka (KRaft mode) on localhost:9092
@@ -58,9 +69,9 @@ All paths are under `/api/v1`.
 | GET | `/invites/{token}` | any | Invite preview; counts as a link preview; `410` if ended |
 | POST | `/invites/{token}/join` | any | `{displayName}`; optional `X-Device-Id`; returns `sync`, `deviceCount`, and `recentChat` (last 50 messages); emits `presence` `"joined"` on new logical session; `410` if ended |
 | POST | `/parties/{id}/leave` | participant | Optional `X-Device-Id`; closes session & user SSE streams when last device leaves (or immediately if header omitted) |
-| POST | `/parties/{id}/reactions` | participant | `{emoji}`; rate-limited (`429` above 5 interactions/5s per user per party); `503` if Kafka is unreachable |
+| POST | `/parties/{id}/reactions` | participant | `{emoji}` (`👍`, `❤️`, `😂`, `😮`, `😢`, `🔥`); rate-limited (`429` above 5 interactions/5s per user per party); `503` if Kafka is unreachable |
 | POST | `/parties/{id}/chat` | participant | `{text}`, max 280 chars; shares the 5/5s rate limit (`429`); `503` if Kafka is unreachable |
-| GET | `/parties/{id}/events` | participant | SSE stream with 15s `:ping` heartbeat comments, immediate `playback` snapshot, and clean close on full leave or `party.ended` |
+| GET | `/parties/{id}/events` | participant | SSE stream (`playback`, `presence`, `reaction`, `chat`, `party.ended`) with 15s `:ping` heartbeat comments, immediate `playback` snapshot, and clean close on full leave or `party.ended` |
 | POST | `/webhooks/subscription-purchased` | any (demo) | `{userId, planId}`; deduplicated by `(userId, planId)` |
 | GET | `/metrics` | any | KPIs (host excluded from join counts/shares; `conversion_rate` numerator counts only non-subscribed joiners) |
 
@@ -70,7 +81,7 @@ All paths are under `/api/v1`.
 
 ## Assumptions and limitations
 
-- **In-memory storage:** all state is lost on restart; single instance only (no shared state across replicas).
+- **In-memory storage:** all state is lost on restart, and party/playback/session state is not shared across instances (though Kafka fan-out already uses per-instance consumer groups via `INSTANCE_ID`).
 - **Non-subscribed guests:** assumed allowed to watch via invite link without purchasing a subscription.
 - **No real auth:** `X-Subscribed` and `X-User-Id` are trusted as-is.
 - **Mode matching:** `mode` in `POST /api/v1/parties` must match the catalog entry, or `400` is returned.
@@ -80,3 +91,12 @@ All paths are under `/api/v1`.
 - **Display names:** stored in memory per `(partyId, userId)`; the host's display name defaults to its `userId`.
 - **SSE replay:** no full event replay buffer; joiners receive the last 50 chat messages in `JoinResponse.recentChat`, and clients call `/sync` after reconnect.
 - **Kafka scope & fail-fast:** Kafka is used only for reactions and chat (playback and presence go directly over SSE). Consumer `group-id` is `watchparty-${INSTANCE_ID:${random.uuid}}` so every instance fans out all interactions to its local SSE clients. Producer `max.block.ms` and `request.timeout.ms` are set to `3000` so Kafka outages return `503` quickly.
+
+## Design documentation
+
+See [docs/DESIGN.md](docs/DESIGN.md) for:
+
+- Current single-node architecture vs. target multi-pod production architecture (Mermaid diagrams).
+- End-to-end flows (create/play, multi-device & late join, leave/end, Kafka → SSE, metrics).
+- Key trade-offs (SSE vs. WebSockets, server-anchored sync, monotonic `version`, hard `SEEK` vs. rate nudging).
+- Scaling playback beyond a single node and the planned host-disconnect grace period.
